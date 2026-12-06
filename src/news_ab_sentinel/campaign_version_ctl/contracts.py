@@ -98,10 +98,12 @@ class EditionCommitReceipt:
     record: ChannelEditionRecord
     invalidation: CacheInvalidationEvent
     diff: EditionDiffSummary
+    adjudication: Any | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "record": self.record.to_dict(),
             "invalidation": self.invalidation.to_dict(),
             "diff": self.diff.to_dict(),
+            "adjudication": None if self.adjudication is None else self.adjudication.to_dict(),
         }

@@ -26,7 +26,10 @@ from news_ab_sentinel.kill_switch_executor import (
     KillSwitchPolicy,
 )
 from news_ab_sentinel.mutex_slot_allocator import (
+    AllocationAdjudicationRejected,
     CampaignSlotProposal,
+    ChannelCoordinateFrozenError,
+    LegacyCovariateCrossingError,
     MutexSlotAllocatorService,
 )
 from news_ab_sentinel.push_ab_audit_store import PushAbAuditStoreService
@@ -57,6 +60,7 @@ def build_runtime(db_path: str | Path, policy: dict[str, Any]) -> dict[str, Any]
         default_total_slots=total_slots,
         default_salt=hash_salt,
         default_fallback_strategy=fallback_strategy,
+        sticky_config=policy.get("sticky_rebalance", {}),
     )
     version_svc = CampaignVersionControlService(wal_store=wal_store, slot_allocator=allocator_svc)
     guard_svc = ComplaintRateGuardService(thresholds=GuardrailThresholds.from_policy(policy))
@@ -218,21 +222,96 @@ def run_scenario_pipeline(
             temp_dir.cleanup()
 
 
+def _parse_optional_int(raw: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return int(raw[key])
+    return None
+
+
+def _parse_optional_str(raw: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return str(raw[key])
+    return None
+
+
+def _parse_migration_budget(raw: dict[str, Any]) -> dict[str, Any] | int | float | None:
+    budget = raw.get("migration_budget")
+    if budget is None:
+        return None
+    if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+        return budget
+    if isinstance(budget, dict):
+        return dict(budget)
+    raise ValueError("migration_budget must be an integer slot limit or an object of limits")
+
+
+def _parse_legacy_samples(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
+    for key in ("legacy_samples", "migrated_samples", "cross_edition_samples"):
+        if key in raw and raw[key] is not None:
+            rows = raw[key]
+            if not isinstance(rows, list):
+                raise ValueError(f"{key} must be a list of legacy sample rows")
+            return list(rows)
+    return None
+
+
+def _allocate_kwargs(raw: dict[str, Any]) -> dict[str, Any]:
+    """Extract the sticky-adjudication options shared by CLI and the allocate entry."""
+    mode = str(raw.get("rebalance_mode", raw.get("mode", "sticky"))).lower()
+    sticky = bool(raw.get("sticky", mode in ("sticky", "minimum_migration", "minimal_migration")))
+    return {
+        "total_slots": _parse_optional_int(raw, "total_slots"),
+        "layer_salt": _parse_optional_str(raw, "layer_salt", "hash_salt", "salt"),
+        "cutover_ts": _parse_optional_int(raw, "cutover_ts", "effective_ts"),
+        "reader_ids": (
+            [str(rid) for rid in raw["reader_ids"]]
+            if raw.get("reader_ids") is not None
+            else None
+        ),
+        "legacy_samples": _parse_legacy_samples(raw),
+        "evaluation_window_start_ts": _parse_optional_int(
+            raw, "evaluation_window_start_ts", "covariate_evaluation_start_ts"
+        ),
+        "migration_budget": _parse_migration_budget(raw),
+        "sticky": sticky,
+        "legacy_strict": bool(raw.get("legacy_strict", raw.get("strict_legacy_migration", False))),
+        "anchor_campaign_ids": (
+            [str(cid) for cid in raw["anchor_campaign_ids"]]
+            if raw.get("anchor_campaign_ids") is not None
+            else ()
+        ),
+    }
+
+
 def _cmd_allocate(args: argparse.Namespace, policy: dict[str, Any]) -> dict[str, Any]:
     raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
     channel_id = args.channel or str(raw["channel_id"])
     proposals = _parse_proposals(raw["proposals"])
     rt = build_runtime(args.db, policy)
+    version_ctl = rt["version_ctl"]
+    current = version_ctl.get_current_edition(channel_id)
     expected = args.expected_edition
     if expected is None:
-        current = rt["version_ctl"].get_current_edition(channel_id)
         expected = current.edition if current else 0
-    receipt = rt["version_ctl"].commit_allocation(
+
+    kwargs = _allocate_kwargs(raw)
+    dry_run = bool(getattr(args, "dry_run", False)) or bool(raw.get("dry_run", False))
+    if dry_run:
+        adjudication = version_ctl.adjudicate_allocation(
+            channel_id=channel_id,
+            proposals=proposals,
+            **kwargs,
+        )
+        return {"dry_run": True, "expected_edition": expected, "adjudication": adjudication.to_dict()}
+
+    receipt = version_ctl.commit_allocation(
         channel_id=channel_id,
         proposals=proposals,
         expected_edition=expected,
-        total_slots=int(raw.get("total_slots", 10000)),
         reason=args.reason,
+        **kwargs,
     )
     return receipt.to_dict()
 
@@ -317,6 +396,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_alloc.add_argument("--channel", default=None, help="Override channel_id")
     p_alloc.add_argument("--expected-edition", type=int, default=None, help="Optimistic lock edition")
     p_alloc.add_argument("--reason", default="cli_allocate", help="Commit reason")
+    p_alloc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run freeze/sticky-migration adjudication and acceptance without committing WAL",
+    )
 
     p_guard = sub.add_parser("evaluate-guardrail", help="Evaluate negative complaint telemetry stream")
     p_guard.add_argument("--db", required=True, help="SQLite WAL database path")
@@ -339,29 +423,51 @@ def main(argv: list[str] | None = None) -> int:
     policy = load_policy(args.policy)
     root = _project_root()
 
-    if args.command == "demo":
-        result = run_scenario_pipeline(
-            scenario_path=root / "sample_data" / "flash_push_normal_window.json",
-            policy=policy,
-            db_path=args.db,
-            export_path=args.export,
-        )
-    elif args.command == "degraded":
-        result = run_scenario_pipeline(
-            scenario_path=root / "sample_data" / "flash_push_degraded_spike.json",
-            policy=policy,
-            db_path=args.db,
-            export_path=args.export,
-        )
-    elif args.command == "allocate":
-        result = _cmd_allocate(args, policy)
-    elif args.command == "evaluate-guardrail":
-        result = _cmd_evaluate_guardrail(args, policy)
-    elif args.command == "trip-kill-switch":
-        result = _cmd_trip_kill_switch(args, policy)
-    else:
-        parser.error(f"Unknown command: {args.command}")
-        return 2
+    try:
+        if args.command == "demo":
+            result = run_scenario_pipeline(
+                scenario_path=root / "sample_data" / "flash_push_normal_window.json",
+                policy=policy,
+                db_path=args.db,
+                export_path=args.export,
+            )
+        elif args.command == "degraded":
+            result = run_scenario_pipeline(
+                scenario_path=root / "sample_data" / "flash_push_degraded_spike.json",
+                policy=policy,
+                db_path=args.db,
+                export_path=args.export,
+            )
+        elif args.command == "allocate":
+            result = _cmd_allocate(args, policy)
+        elif args.command == "evaluate-guardrail":
+            result = _cmd_evaluate_guardrail(args, policy)
+        elif args.command == "trip-kill-switch":
+            result = _cmd_trip_kill_switch(args, policy)
+        else:
+            parser.error(f"Unknown command: {args.command}")
+            return 2
+    except (
+        ChannelCoordinateFrozenError,
+        AllocationAdjudicationRejected,
+        LegacyCovariateCrossingError,
+    ) as exc:
+        # The allocation entry's adjudication verdict is emitted as structured JSON so
+        # operators/automation can inspect the rejection; no WAL/cache switch occurred.
+        payload: dict[str, Any] = {
+            "ok": False,
+            "command": args.command,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        adjudication = getattr(exc, "adjudication", None)
+        if adjudication is not None:
+            payload["adjudication"] = adjudication.to_dict()
+        legacy_report = getattr(exc, "report", None)
+        if legacy_report is not None:
+            payload["legacy_migration"] = legacy_report.to_dict()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 3
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

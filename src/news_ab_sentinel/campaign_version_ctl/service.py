@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 from news_ab_sentinel.core.push_wal_store import PushWalStore
 from news_ab_sentinel.mutex_slot_allocator.contracts import (
+    AllocationAdjudication,
+    AllocationAdjudicationRejected,
     CampaignSlotProposal,
+    ChannelCoordinateFrozenError,
     ChannelMutexSnapshot,
+    LegacySampleRow,
 )
 from news_ab_sentinel.mutex_slot_allocator.service import MutexSlotAllocatorService
 
@@ -40,6 +44,98 @@ class CampaignVersionControlService:
         """List chronological WAL edition history for a channel."""
         return self._ledger.read_history(channel_id)
 
+    def resolve_lineage_coordinates(
+        self,
+        channel_id: str,
+        current: ChannelEditionRecord | None,
+        total_slots: int | None,
+        layer_salt: str | None,
+    ) -> tuple[int, str]:
+        """Resolve effective channel coordinates, enforcing the running-lineage freeze.
+
+        The first edition defines ``(total_slots, layer_salt)``; every later switch must
+        inherit them.  An explicitly requested different value is rejected with
+        :class:`ChannelCoordinateFrozenError` so a running channel can never silently
+        swap its slot space or hash salt through a new edition.
+        """
+        allocator = self.slot_allocator
+        if current is None:
+            effective_total = (
+                allocator.default_total_slots if total_slots is None else int(total_slots)
+            )
+            effective_salt = (
+                allocator.default_salt if layer_salt is None else str(layer_salt)
+            )
+            if effective_total <= 0:
+                raise ValueError("total_slots must be a positive integer")
+            return effective_total, effective_salt
+
+        payload = current.snapshot_payload or {}
+        frozen_total = int(payload.get("total_slots", allocator.default_total_slots))
+        frozen_salt = str(payload.get("layer_salt", allocator.default_salt))
+        if total_slots is not None and int(total_slots) != frozen_total:
+            raise ChannelCoordinateFrozenError(
+                channel_id=channel_id,
+                coordinate_field="total_slots",
+                expected=frozen_total,
+                requested=int(total_slots),
+            )
+        if layer_salt is not None and str(layer_salt) != frozen_salt:
+            raise ChannelCoordinateFrozenError(
+                channel_id=channel_id,
+                coordinate_field="layer_salt",
+                expected=frozen_salt,
+                requested=str(layer_salt),
+            )
+        return frozen_total, frozen_salt
+
+    def adjudicate_allocation(
+        self,
+        channel_id: str,
+        proposals: Sequence[CampaignSlotProposal],
+        total_slots: int | None = None,
+        layer_salt: str | None = None,
+        fallback_strategy: str | None = None,
+        *,
+        cutover_ts: int | None = None,
+        reader_ids: Sequence[str] | None = None,
+        legacy_samples: Sequence[LegacySampleRow | dict[str, Any]] | None = None,
+        evaluation_window_start_ts: int | None = None,
+        migration_budget: dict[str, Any] | int | float | None = None,
+        sticky: bool = True,
+        legacy_strict: bool = False,
+        anchor_campaign_ids: Sequence[str] = (),
+    ) -> AllocationAdjudication:
+        """Run the allocation entry's freeze + sticky-min-migration + acceptance verdict.
+
+        This performs no WAL write and no routing-cache mutation; callers may use it
+        for dry-run adjudication.  ``commit_allocation`` invokes the same path and only
+        commits when the verdict is ACCEPTED.
+        """
+        current = self._ledger.read_latest(channel_id)
+        effective_total, effective_salt = self.resolve_lineage_coordinates(
+            channel_id=channel_id,
+            current=current,
+            total_slots=total_slots,
+            layer_salt=layer_salt,
+        )
+        return self.slot_allocator.adjudicate_allocation(
+            channel_id=channel_id,
+            proposals=proposals,
+            total_slots=effective_total,
+            layer_salt=effective_salt,
+            fallback_strategy=fallback_strategy,
+            baseline_record=current,
+            cutover_ts=cutover_ts,
+            reader_ids=reader_ids,
+            legacy_samples=legacy_samples,
+            evaluation_window_start_ts=evaluation_window_start_ts,
+            migration_budget=migration_budget,
+            sticky=sticky,
+            legacy_strict=legacy_strict,
+            anchor_campaign_ids=anchor_campaign_ids,
+        )
+
     def commit_allocation(
         self,
         channel_id: str,
@@ -49,21 +145,47 @@ class CampaignVersionControlService:
         layer_salt: str | None = None,
         fallback_strategy: str | None = None,
         reason: str = "slot_allocation_commit",
+        *,
+        cutover_ts: int | None = None,
+        reader_ids: Sequence[str] | None = None,
+        legacy_samples: Sequence[LegacySampleRow | dict[str, Any]] | None = None,
+        evaluation_window_start_ts: int | None = None,
+        migration_budget: dict[str, Any] | int | float | None = None,
+        sticky: bool = True,
+        legacy_strict: bool = False,
+        anchor_campaign_ids: Sequence[str] = (),
     ) -> EditionCommitReceipt:
-        """Verify zero-overlap slot bands, CAS-commit in SQLite WAL, and refresh M2 routing cache."""
-        snapshot = self.slot_allocator.build_verified_snapshot(
+        """Adjudicate, verify zero-overlap slots, CAS-commit in WAL, and refresh M2 cache.
+
+        Adjudication and acceptance complete before any WAL/cache mutation.  Any rejection
+        (frozen-coordinate violation, failed acceptance/budget, leakage strict mode) or
+        optimistic-lock conflict leaves the previous edition and its routing cache
+        untouched, so readers keep the original bucketing.
+        """
+        adjudication = self.adjudicate_allocation(
             channel_id=channel_id,
             proposals=proposals,
             total_slots=total_slots,
             layer_salt=layer_salt,
             fallback_strategy=fallback_strategy,
+            cutover_ts=cutover_ts,
+            reader_ids=reader_ids,
+            legacy_samples=legacy_samples,
+            evaluation_window_start_ts=evaluation_window_start_ts,
+            migration_budget=migration_budget,
+            sticky=sticky,
+            legacy_strict=legacy_strict,
+            anchor_campaign_ids=anchor_campaign_ids,
         )
+        if not adjudication.accepted or adjudication.snapshot is None:
+            raise AllocationAdjudicationRejected(adjudication)
         return self._commit_snapshot_internal(
-            snapshot=snapshot,
+            snapshot=adjudication.snapshot,
             expected_edition=expected_edition,
             status="ACTIVE",
             active_strategy="mutex_experiment_layer",
             reason=reason,
+            adjudication=adjudication,
         )
 
     def commit_rollback_to_fallback(
@@ -78,12 +200,19 @@ class CampaignVersionControlService:
         reason: str = "kill_switch_rollback",
     ) -> EditionCommitReceipt:
         """Atomically commit a 100% fallback edition in SQLite WAL and evict prior experiment cache."""
+        current = self._ledger.read_latest(channel_id)
+        effective_total, effective_salt = self.resolve_lineage_coordinates(
+            channel_id=channel_id,
+            current=current,
+            total_slots=total_slots,
+            layer_salt=layer_salt,
+        )
         snapshot = self.slot_allocator.build_fallback_snapshot(
             channel_id=channel_id,
             start_ts=start_ts,
             end_ts=end_ts,
-            total_slots=total_slots,
-            layer_salt=layer_salt,
+            total_slots=effective_total,
+            layer_salt=effective_salt,
             fallback_strategy=fallback_strategy,
         )
         return self._commit_snapshot_internal(
@@ -126,6 +255,7 @@ class CampaignVersionControlService:
         status: str,
         active_strategy: str,
         reason: str,
+        adjudication: AllocationAdjudication | None = None,
     ) -> EditionCommitReceipt:
         previous, committed = self._ledger.commit_cas(
             channel_id=snapshot.channel_id,
@@ -149,4 +279,9 @@ class CampaignVersionControlService:
             invalidated=cache_event["evicted_config_hash"] is not None,
         )
         diff = diff_edition_payloads(committed.channel_id, previous, committed)
-        return EditionCommitReceipt(record=committed, invalidation=invalidation, diff=diff)
+        return EditionCommitReceipt(
+            record=committed,
+            invalidation=invalidation,
+            diff=diff,
+            adjudication=adjudication,
+        )

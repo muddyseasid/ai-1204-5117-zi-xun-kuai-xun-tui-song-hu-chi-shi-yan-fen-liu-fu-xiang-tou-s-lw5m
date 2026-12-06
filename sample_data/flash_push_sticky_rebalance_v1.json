@@ -1,0 +1,38 @@
+{
+  "scenario_name": "flash_push_sticky_rebalance_v1",
+  "channel_id": "flash_news_ramp",
+  "total_slots": 10000,
+  "layer_salt": "flash-layer-salt-2026",
+  "window_start_ts": 1765200000,
+  "window_end_ts": 1765214400,
+  "note": "Mid-run ramp baseline: stable evergreen arm 30%, control holdback 50%, new push strategy 20%.",
+  "proposals": [
+    {
+      "campaign_id": "stable_strategy_a",
+      "strategy_name": "evergreen_ranker_v1",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.30
+    },
+    {
+      "campaign_id": "control_holdback",
+      "strategy_name": "editorial_digest_safe_v0",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.50,
+      "is_holdback": true
+    },
+    {
+      "campaign_id": "new_push_strategy",
+      "strategy_name": "breaking_push_v2",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.20
+    }
+  ],
+  "reader_ids": [
+    "rdr_demo_001",
+    "rdr_demo_002",
+    "rdr_demo_003"
+  ]
+}

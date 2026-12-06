@@ -25,6 +25,15 @@
     "min_covariate_variance": 1e-12,
     "reject_on_leakage": false
   },
+  "sticky_rebalance": {
+    "enabled": true,
+    "planner": "exact_subset_dp_min_unaffected_evacuation",
+    "max_slot_churn": null,
+    "max_slot_churn_ratio": 1.0,
+    "max_unaffected_evacuated_slots": null,
+    "legacy_reject_on_covariate_crossing": false,
+    "reader_migration_cohort_limit": 20000
+  },
   "kill_switch": {
     "cooldown_seconds": 900,
     "auto_rollback_on_critical": true,

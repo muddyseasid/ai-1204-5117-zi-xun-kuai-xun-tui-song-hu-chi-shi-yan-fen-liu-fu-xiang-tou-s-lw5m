@@ -17,7 +17,10 @@ from news_ab_sentinel.cli import build_runtime, load_policy
 from news_ab_sentinel.complaint_rate_guard import ComplaintStreamFrame
 from news_ab_sentinel.cuped_lift_estimator import CovariateLeakageError, ReaderMetricObservation
 from news_ab_sentinel.mutex_slot_allocator import (
+    AllocationAdjudicationRejected,
     CampaignSlotProposal,
+    ChannelCoordinateFrozenError,
+    LegacyCovariateCrossingError,
     MutexConflictError,
     StaleRoutingCacheError,
 )
@@ -29,7 +32,7 @@ ROUTE_CATALOG = [
     {"method": "GET", "path": "/api/channels/{channel_id}/edition", "summary": "Inspect active WAL edition and cache"},
     {"method": "GET", "path": "/api/channels/{channel_id}/history", "summary": "Inspect edition history, tickets, and audits"},
     {"method": "POST", "path": "/api/buckets/apportion", "summary": "M1 largest-remainder or logit quota apportionment"},
-    {"method": "POST", "path": "/api/channels/allocate", "summary": "M2+M3 zero-overlap allocation with WAL CAS commit"},
+    {"method": "POST", "path": "/api/channels/allocate", "summary": "M2+M3 freeze-coordinate + sticky minimum-migration adjudication and WAL CAS commit"},
     {"method": "POST", "path": "/api/channels/route", "summary": "M2 edition/hash-checked deterministic reader routing"},
     {"method": "POST", "path": "/api/guardrails/evaluate", "summary": "M4 negative complaint rate guardrail evaluation"},
     {"method": "POST", "path": "/api/cuped/estimate", "summary": "M5 strict pre-period CUPED lift estimation"},
@@ -97,7 +100,9 @@ class SentinelApplication:
         if path == "/api/channels/allocate":
             channel_id = str(body["channel_id"])
             expected_edition = int(body.get("expected_edition", 0))
-            total_slots = int(body.get("total_slots", 10000))
+            raw_total = body.get("total_slots")
+            total_slots = None if raw_total is None else int(raw_total)
+            layer_salt = body.get("layer_salt") or body.get("hash_salt") or body.get("salt")
             proposals = [
                 CampaignSlotProposal(
                     campaign_id=str(p["campaign_id"]),
@@ -115,12 +120,51 @@ class SentinelApplication:
                 )
                 for p in body.get("proposals", [])
             ]
+            mode = str(body.get("rebalance_mode", body.get("mode", "sticky"))).lower()
+            sticky = bool(body.get("sticky", mode in ("sticky", "minimum_migration", "minimal_migration")))
+            allocate_kwargs: dict[str, Any] = {
+                "total_slots": total_slots,
+                "layer_salt": str(layer_salt) if layer_salt is not None else None,
+                "cutover_ts": (
+                    None
+                    if body.get("cutover_ts", body.get("effective_ts")) is None
+                    else int(body.get("cutover_ts", body.get("effective_ts")))
+                ),
+                "reader_ids": (
+                    [str(rid) for rid in body["reader_ids"]]
+                    if body.get("reader_ids") is not None
+                    else None
+                ),
+                "legacy_samples": body.get("legacy_samples", body.get("migrated_samples")),
+                "evaluation_window_start_ts": (
+                    None
+                    if body.get("evaluation_window_start_ts") is None
+                    else int(body["evaluation_window_start_ts"])
+                ),
+                "migration_budget": body.get("migration_budget"),
+                "sticky": sticky,
+                "legacy_strict": bool(
+                    body.get("legacy_strict", body.get("strict_legacy_migration", False))
+                ),
+                "anchor_campaign_ids": (
+                    [str(cid) for cid in body["anchor_campaign_ids"]]
+                    if body.get("anchor_campaign_ids") is not None
+                    else ()
+                ),
+            }
+            if bool(body.get("dry_run", False)):
+                adjudication = self.runtime["version_ctl"].adjudicate_allocation(
+                    channel_id=channel_id,
+                    proposals=proposals,
+                    **allocate_kwargs,
+                )
+                return HTTPStatus.OK, {"dry_run": True, "adjudication": adjudication.to_dict()}
             receipt = self.runtime["version_ctl"].commit_allocation(
                 channel_id=channel_id,
                 proposals=proposals,
                 expected_edition=expected_edition,
-                total_slots=total_slots,
                 reason=str(body.get("reason", "http_allocate")),
+                **allocate_kwargs,
             )
             return HTTPStatus.OK, receipt.to_dict()
 
@@ -244,8 +288,20 @@ def _make_handler(app: SentinelApplication) -> type[BaseHTTPRequestHandler]:
                     self._send_json(int(HTTPStatus.BAD_REQUEST), {"error": "JSON body must be an object"})
                     return
                 status, payload = app.handle_post(parsed.path, data)
+            except AllocationAdjudicationRejected as exc:
+                status = HTTPStatus.BAD_REQUEST
+                payload = {"error": str(exc), "adjudication": exc.adjudication.to_dict()}
+            except LegacyCovariateCrossingError as exc:
+                status = HTTPStatus.BAD_REQUEST
+                payload = {"error": str(exc), "legacy_migration": exc.report.to_dict()}
             except (StaleEditionConflictError, MutexConflictError, StaleRoutingCacheError) as exc:
                 status, payload = HTTPStatus.CONFLICT, {"error": str(exc)}
+                if isinstance(exc, ChannelCoordinateFrozenError):
+                    payload["error_type"] = "ChannelCoordinateFrozenError"
+                    payload["channel_id"] = exc.channel_id
+                    payload["coordinate_field"] = exc.coordinate_field
+                    payload["expected"] = exc.expected_coordinate
+                    payload["requested"] = exc.requested_coordinate
             except (CovariateLeakageError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 status, payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
             except Exception as exc:  # pragma: no cover - defensive fallback

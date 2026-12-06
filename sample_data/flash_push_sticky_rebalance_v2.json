@@ -1,0 +1,61 @@
+{
+  "scenario_name": "flash_push_sticky_rebalance_v2",
+  "channel_id": "flash_news_ramp",
+  "total_slots": 10000,
+  "layer_salt": "flash-layer-salt-2026",
+  "cutover_ts": 1765200000,
+  "evaluation_window_start_ts": 1765200000,
+  "window_start_ts": 1765200000,
+  "window_end_ts": 1765214400,
+  "note": "Small-step scale-up of the new push strategy 20% -> 30% funded by the control 50% -> 40%; the untouched stable arm keeps its exact [7000,10000) segment with zero evacuation. Coordinates are identical to v1 (frozen lineage).",
+  "migration_budget": {
+    "max_slot_churn_ratio": 0.2
+  },
+  "reader_ids": [
+    "rdr_demo_001",
+    "rdr_demo_002",
+    "rdr_demo_003",
+    "rdr_zh_10041",
+    "rdr_zh_10042",
+    "rdr_zh_10043",
+    "rdr_zh_10044",
+    "rdr_zh_10045",
+    "rdr_zh_10046"
+  ],
+  "legacy_samples": [
+    {
+      "reader_id": "rdr_legacy_ok",
+      "covariate_window_end_ts": 1765199900,
+      "outcome_window_start_ts": 1765200100
+    },
+    {
+      "reader_id": "rdr_legacy_cross",
+      "covariate_window_end_ts": 1765200500,
+      "outcome_window_start_ts": 1765201000
+    }
+  ],
+  "proposals": [
+    {
+      "campaign_id": "stable_strategy_a",
+      "strategy_name": "evergreen_ranker_v1",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.30
+    },
+    {
+      "campaign_id": "control_holdback",
+      "strategy_name": "editorial_digest_safe_v0",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.40,
+      "is_holdback": true
+    },
+    {
+      "campaign_id": "new_push_strategy",
+      "strategy_name": "breaking_push_v2",
+      "start_ts": 1765200000,
+      "end_ts": 1765214400,
+      "weight": 0.30
+    }
+  ]
+}
